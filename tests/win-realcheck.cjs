@@ -60,9 +60,13 @@ function judgeShortcuts(list) {
   const problems = [];
   if (!news.length) problems.push('找不到新名「' + NEW_NAME + '」的捷徑');
   for (const w of ['桌面', '開始選單']) if (news.length && !news.some(i => i.where === w)) problems.push(w + '沒有新名捷徑');
-  for (const s of stale) problems.push('舊名捷徑殘留：' + s.where + '／' + s.rel);
-  for (const n of news) if (!n.targetExists) problems.push('新名捷徑指到不存在的檔：' + n.where + '／' + n.rel);
-  for (const n of news) if (n.targetExists && n.targetIsApp !== true) problems.push('新名捷徑指的不是這次安裝的主程式：' + n.where + '／' + n.rel);
+  for (const s of stale) problems.push('舊名捷徑殘留：' + s.where + '／' + base(s.rel) + '.lnk');
+  for (const n of news) {
+    if (n.target === '') problems.push('讀不到新名捷徑指到哪：' + n.where + '／' + base(n.rel) + '.lnk' + (n.err ? '（' + redact(String(n.err)).slice(0, 120) + '）' : ''));
+    else if (n.agree === false) problems.push('兩種讀法讀到的捷徑目標不一樣：' + n.where + '／' + base(n.rel) + '.lnk');
+    else if (!n.targetExists) problems.push('新名捷徑指到不存在的檔：' + n.where + '／' + base(n.rel) + '.lnk');
+  }
+  for (const n of news) if (n.targetExists && n.targetIsApp !== true) problems.push('新名捷徑指的不是這次安裝的主程式：' + n.where + '／' + base(n.rel) + '.lnk');
   return { ok: problems.length === 0, problems };
 }
 // 登入畫面：從視窗的無障礙資訊讀到的元件（跟螢幕閱讀器讀到的一樣）：[{ t: 種類, n: 名稱, on: 能不能按, off: 在不在畫面外 }]。只回報有沒有，不印內容。
@@ -280,22 +284,42 @@ const PS = {
     "$st=0; try { $st=([DateTimeOffset]$f.StartTime).ToUnixTimeMilliseconds() } catch {}",
     "[Console]::Out.Write((ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ seen=$true; pid=$f.Id; startMs=$st; finished=[bool]$done; exit=$code; secs=[math]::Round(((Get-Date)-$t0).TotalSeconds,1) })))",
   ].join('\n') + '\n',
+  // 捷徑：兩種讀法都跑、各自記結果（成功／空白／出錯的種類和代碼），存在與否交給 Node 判斷
   shortcuts: PS_HEAD + [
-    "$sh=New-Object -ComObject WScript.Shell",
+    "$sh=$null; $app=$null",
+    "try { $sh=New-Object -ComObject WScript.Shell } catch { $sh=$null }",
+    "try { $app=New-Object -ComObject Shell.Application } catch { $app=$null }",
+    "function ErrTag($e){ try { return 'error:'+$e.Exception.GetType().Name+':'+('{0:X8}' -f $e.Exception.HResult) } catch { return 'error' } }",
     "$roots=@(@{w='desktop';d=[Environment]::GetFolderPath('Desktop')},@{w='desktop';d=[Environment]::GetFolderPath('CommonDesktopDirectory')},@{w='startmenu';d=[Environment]::GetFolderPath('Programs')},@{w='startmenu';d=[Environment]::GetFolderPath('CommonPrograms')})",
     "$out=@()",
     "foreach($r in $roots){",
     "  if(-not $r.d -or -not (Test-Path -LiteralPath $r.d)){continue}",
     // 公用資料夾裡有些子資料夾本來就讀不到：這類錯誤只記在錯誤輸出，不中斷
     "  Get-ChildItem -LiteralPath $r.d -Recurse -Filter *.lnk -File -ErrorAction SilentlyContinue -ErrorVariable ge | ForEach-Object {",
-    "    $t=''; try { $t=[string]$sh.CreateShortcut($_.FullName).TargetPath } catch {}",
-    "    $hit=$_.Name.Contains($env:LNK_MATCH) -or ($t -and $env:APP_DIR -and $t.StartsWith($env:APP_DIR.TrimEnd('\\')+'\\',[StringComparison]::OrdinalIgnoreCase))",
-    "    $isApp=[bool]($t -and $env:APP_DIR -and [string]::Equals($t,(Join-Path $env:APP_DIR $env:APP_EXE),[StringComparison]::OrdinalIgnoreCase))",
-    "    if($hit){ $out+=[pscustomobject]@{ where=$r.w; rel=$_.FullName.Substring($r.d.Length).TrimStart('\\'); full=$_.FullName; targetExists=[bool]($t -and (Test-Path -LiteralPath $t)); targetIsApp=$isApp } }",
+    "    $f=$_",
+    "    $ws=''; $wsState='nocom'",
+    "    if($sh){ try { $l=$sh.CreateShortcut($f.FullName); $ws=[string]$l.TargetPath; if($ws){$wsState='ok'}else{$wsState='empty'} } catch { $wsState=ErrTag $_ } }",
+    "    $sp=''; $spState='nocom'",
+    "    if($app){ try { $sp=[string]$app.Namespace($f.DirectoryName).ParseName($f.Name).GetLink.Path; if($sp){$spState='ok'}else{$spState='empty'} } catch { $spState=ErrTag $_ } }",
+    "    $dirPfx=$env:APP_DIR.TrimEnd('\\')+'\\'",
+    "    $hit=$f.Name.Contains($env:LNK_MATCH) -or ($ws -and $ws.StartsWith($dirPfx,[StringComparison]::OrdinalIgnoreCase)) -or ($sp -and $sp.StartsWith($dirPfx,[StringComparison]::OrdinalIgnoreCase))",
+    "    if($hit){ $out+=[pscustomobject]@{ where=$r.w; rel=$f.FullName.Substring($r.d.Length).TrimStart('\\'); full=$f.FullName; ws=$ws; wsState=$wsState; sp=$sp; spState=$spState } }",
     "  }",
     "  if($ge){ [Console]::Error.WriteLine('skip ' + @($ge).Count + ' unreadable folders') }",
     "}",
     "[Console]::Out.Write((ConvertTo-Json -InputObject @($out) -Compress))",
+  ].join('\n') + '\n',
+  // 最近幾分鐘「程式當掉」的系統紀錄（事件 1000）：只取程式名、出錯的模組名、錯誤代碼，不取路徑
+  // 只找「這次這個安裝程式」的當機紀錄（Application Error／事件 1000、程式名＝安裝檔名、時間在這次之後）
+  // 輸出：query＝ok／fail、matched＝符合的（只有模組名、錯誤代碼、位置）、others＝同時段其他程式當機的「數量」
+  crashinfo: PS_HEAD + [
+    "$since=[DateTimeOffset]::FromUnixTimeMilliseconds([int64]$env:SINCE_MS).LocalDateTime",
+    "$q='ok'; $ev=@()",
+    "try { $ev=@(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'; Id=1000; StartTime=$since} -ErrorAction Stop) } catch { if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){ $ev=@() } else { $q='fail' } }",
+    "$m=@(); $others=0",
+    "foreach($e in $ev){ $d=@{}; try { foreach($x in ([xml]$e.ToXml()).Event.EventData.Data){ $d[[string]$x.Name]=[string]$x.'#text' } } catch {}",
+    "  if([string]::Equals($d['AppName'],$env:INST_NAME,[StringComparison]::OrdinalIgnoreCase)){ $m+=[pscustomobject]@{ module=$d['ModuleName']; code=$d['ExceptionCode']; offset=$d['FaultingOffset'] } } else { $others++ } }",
+    "[Console]::Out.Write((ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ query=$q; matched=@($m); others=$others })))",
   ].join('\n') + '\n',
   // 只拍程式視窗：用 PrintWindow 拍視窗本身（不從螢幕截，免得拍到別的東西）；拍出來一片同色會在日誌註明
   shotWindow: PS_HEAD + "Add-Type -AssemblyName System.Drawing\n" + WIN32 + [
@@ -542,16 +566,64 @@ function installerOf(version) {
   return f;
 }
 // 靜默安裝：安裝程式結束代碼要是 0，裝完的版本要是這一版
+// 安裝前後的「痕跡」：安裝位置底下有哪些資料夾、現有安裝的主要檔案大小和修改時間；前後一樣＝什麼都沒動到
+function installFootprint() {
+  const bases = [path.join(LOCALAPPDATA, 'Programs'), process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean);
+  const lnkRoots = [path.join(process.env.USERPROFILE || '', 'Desktop'), path.join(process.env.PUBLIC || '', 'Desktop'),
+    path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs'), path.join(process.env.ProgramData || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs')];
+  const out = {};
+  // 一個資料夾底下所有檔案（含子資料夾）的大小＋修改時間
+  // tolerant＝捷徑資料夾：系統本來就有讀不到的子資料夾，跳過不算失敗（捷徑本身讀不到才算）；安裝資料夾一律不准有讀不到的
+  const walk = (root, filter, tolerant) => {
+    const acc = [];
+    const go = d => { let list; try { list = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { if (tolerant && d !== root && (e.code === 'EPERM' || e.code === 'EACCES')) return; throw e; } for (const e of list) { const f = path.join(d, e.name); if (e.isDirectory()) go(f); else if (!filter || filter(e.name)) { const st = fs.statSync(f); acc.push(path.relative(root, f) + '=' + st.size + '@' + st.mtimeMs); } } };
+    go(root); return acc.sort();
+  };
+  // 在不在：只有「確定不存在」（ENOENT）才算不存在，其他讀取錯誤一律往外丟
+  const exists = p => { try { fs.statSync(p); return true; } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false; throw e; } };
+  try {
+    for (const b of bases) out['base:' + b] = exists(b) ? fs.readdirSync(b).sort() : '（沒有這個資料夾）';
+    for (const b of bases) for (const n of (Array.isArray(out['base:' + b]) ? out['base:' + b] : [])) {
+      const d = path.join(b, n);
+      if (fs.statSync(d).isDirectory() && (n === OLD_NAME || exists(path.join(d, APP_EXE)))) out['dir:' + d] = walk(d);
+    }
+    for (const r of lnkRoots) out['lnk:' + r] = exists(r) ? walk(r, n => n.includes('分潤'), true) : '（沒有這個資料夾）';
+  } catch { return null; } // 有任何一處讀不到＝分不出來有沒有動到 → 不准重試
+  return JSON.stringify(out);
+}
+const INSTALLER_CRASH = 3221225477; // 0xC0000005 記憶體存取錯誤
+// 安裝程式在雲端機上偶爾會當掉：只有「代碼剛好是 3221225477、而且前後痕跡完全沒變（什麼都沒裝上）」才等 15 秒重試，最多 3 次。
+// 重試只是為了讓後面的測試還能做；「第一次就成功」另外算一項判定，重試才成功一樣算沒過。
 async function silentInstall(version) {
   const exe = installerOf(version);
   log('靜默安裝', path.basename(exe), '…');
-  const r = cp.spawnSync(exe, ['/S'], { timeout: 5 * 60 * 1000, windowsHide: true });
-  if (r.error) throw r.error;
-  let dir = '';
-  for (let i = 0; i < 60; i++) { dir = findInstall(); if (dir) break; await sleep(2000); }
-  let v = ''; try { v = dir ? asarInfo(dir).version : ''; } catch { v = ''; }
-  const ok = r.status === 0 && !!dir && v === version;
-  return { dir, ok, detail: '安裝程式結束代碼 ' + r.status + '；' + (dir ? '裝好的版本 ' + (v || '讀不到') : '找不到安裝資料夾') };
+  const tries = [];
+  let r = null, dir = '', v = '';
+  for (let n = 1; n <= 3; n++) {
+    const t0 = Date.now(), before = installFootprint();
+    try { r = cp.spawnSync(exe, ['/S'], { timeout: 5 * 60 * 1000, windowsHide: true }); } catch (e) { r = { status: null, error: e }; }
+    if (r.error) { tries.push('第' + n + '次開不起來或逾時：' + redact(String(r.error.code || r.error.message || r.error)).slice(0, 80)); break; }
+    dir = '';
+    for (let i = 0; i < (r.status === 0 ? 60 : 5); i++) { dir = findInstall(); if (dir) break; await sleep(2000); }
+    v = ''; try { v = dir ? asarInfo(dir).version : ''; } catch { v = ''; }
+    if (r.status === 0 && dir && v === version) { tries.push('第' + n + '次成功'); break; }
+    const afterFp = installFootprint();
+    const untouched = before !== null && afterFp !== null && afterFp === before;
+    let crashText = '';
+    if (r.status === INSTALLER_CRASH) {
+      const c = await psJson('crashinfo', { SINCE_MS: String(t0 - 2000), INST_NAME: path.basename(exe) });
+      crashText = !c ? '；當機紀錄查不到（查詢失敗）' : c.query !== 'ok' ? '；當機紀錄查詢失敗' : c.matched.length
+        ? '；系統當機紀錄：' + c.matched.map(e => '模組 ' + e.module + '、代碼 ' + e.code + '、位置 ' + e.offset).join('／').slice(0, 300)
+        : '；沒有這個安裝程式的當機紀錄' + (c.others ? '（同時段有 ' + c.others + ' 筆別的程式當機）' : '');
+    }
+    tries.push('第' + n + '次結束代碼 ' + r.status + (untouched ? '、什麼都沒裝上' : before === null || afterFp === null ? '、讀不到安裝前後的檔案（分不出有沒有動到）' : '、有裝了一部分或改到東西') + crashText);
+    log('靜默安裝沒成功：', tries[tries.length - 1]);
+    if (!(r.status === INSTALLER_CRASH && untouched) || n === 3) break;
+    await sleep(15000);
+  }
+  const installed = !!r && r.status === 0 && !!dir && v === version;
+  const firstTryOk = installed && tries.length === 1;
+  return { dir, ok: installed, firstTryOk, tries, detail: '安裝程式結束代碼 ' + (r ? r.status : '無') + '；' + (dir ? '裝好的版本 ' + (v || '讀不到') : '找不到安裝資料夾') + (tries.length > 1 ? '；試了 ' + tries.length + ' 次：' + tries.join('｜') : '') };
 }
 async function uninstall(dir) {
   if (!isOurInstall(dir)) return { ok: false, detail: '這個資料夾不是分潤小幫手，不動它' };
@@ -566,11 +638,27 @@ async function uninstall(dir) {
   while (!gone && Date.now() < until) { await sleep(Math.min(500, Math.max(0, until - Date.now()))); gone = isGone(); }
   return { ok: r.status === 0 && gone, detail: '解除安裝程式結束代碼 ' + r.status + '；主程式和程式檔' + (gone ? '都已清掉' : '還在') };
 }
+// 同一個檔？先用系統的真實路徑（會把短檔名、大小寫統一）比，取不到才用字面比
+function realLower(p) { try { return fs.realpathSync.native(p).toLowerCase(); } catch { return String(p || '').toLowerCase(); } }
 async function snapshotShortcuts(dir, file) {
   const raw = await psJson('shortcuts', { LNK_MATCH: '分潤', APP_DIR: dir, APP_EXE });
   if (raw === null) throw new Error('讀不到捷徑清單');
-  const list = raw.map(i => ({ ...i, where: i.where === 'desktop' ? '桌面' : '開始選單' }));
-  fs.writeFileSync(path.join(OUT_DIR, file), JSON.stringify(redactDeep(list.map(i => ({ where: i.where, rel: i.rel, targetExists: i.targetExists, targetIsApp: i.targetIsApp }))), null, 2), 'utf8');
+  const appExe = realLower(path.win32.join(dir, APP_EXE));
+  const has = t => !!t && fs.existsSync(t);
+  const list = raw.map(i => {
+    const ws = String(i.ws || ''), sp = String(i.sp || '');
+    const wsExists = has(ws), spExists = has(sp);
+    const target = wsExists ? ws : spExists ? sp : (ws || sp);
+    return {
+      ...i, where: i.where === 'desktop' ? '桌面' : '開始選單', target,
+      wsExists, spExists, agree: !!ws && !!sp ? realLower(ws) === realLower(sp) : null,
+      targetExists: has(target), targetIsApp: has(target) && realLower(target) === appExe,
+      err: 'WScript ' + i.wsState + '、檔案總管 ' + i.spState,
+    };
+  });
+  // 公開紀錄只寫允許的欄位：捷徑名、兩種讀法的狀態、指到的「檔名」（不寫資料夾）、判定結果
+  const pub = list.map(i => ({ where: i.where, rel: path.win32.basename(String(i.rel)), wsState: i.wsState, wsFile: path.win32.basename(String(i.ws || '')), wsExists: i.wsExists, spState: i.spState, spFile: path.win32.basename(String(i.sp || '')), spExists: i.spExists, agree: i.agree, targetExists: i.targetExists, targetIsApp: i.targetIsApp }));
+  fs.writeFileSync(path.join(OUT_DIR, file), JSON.stringify(redactDeep(pub), null, 2), 'utf8');
   return list;
 }
 // 使用者資料夾裡每個檔案的「大小＋修改時間」（整個資料夾往下找，最多 20000 個）
@@ -580,7 +668,7 @@ function snapFiles(root) {
   (function walk(d) { let xs = []; try { xs = fs.readdirSync(d); } catch { return; } for (const x of xs) { if (m.size >= 20000) return; const p = path.join(d, x); let st; try { st = fs.statSync(p); } catch { continue; } if (st.isDirectory()) walk(p); else m.set(path.relative(root, p), st.size + ':' + st.mtimeMs); } })(root);
   return m;
 }
-const showList = list => list.length ? list.map(i => i.where + '／' + i.rel).join('；') : '（一個都沒有）';
+const showList = list => list.length ? list.map(i => i.where + '／' + path.win32.basename(String(i.rel))).join('；') : '（一個都沒有）';
 const journal = () => { try { const d = userDir(); return d ? JSON.parse(fs.readFileSync(path.join(d, '更新狀態.json'), 'utf8')) : null; } catch { return null; } };
 const showJournal = j => j ? JSON.stringify({ phase: j.phase, version: j.version, 這一輪寫的: j.這一輪寫的, 安裝檔送完: j.安裝檔送完 }) : '（還沒有）';
 // 下載好＝這一輪寫的更新狀態（檔案時間在這一輪開始之後）是 downloaded＋版本對，而且本機更新來源這一輪真的把安裝檔完整送出去了
@@ -683,6 +771,13 @@ function saveAppLog(tag) {
 }
 
 const checks = [];
+// 安裝這一步：裝好了沒（決定後面還能不能測）＋「第一次就成功」另外一項（重試才成功算沒過）
+async function installStep(id, title, version, judge) {
+  let r = null;
+  await step(id, title, async () => { r = await silentInstall(version); return judge ? judge(r) : r; });
+  if (r) await step(id + '-firsttry', '　└ 安裝程式第一次就成功（沒有當掉、不用重試）', async () => ({ ok: r.firstTryOk === true, detail: (r.tries || []).join('｜') || '沒有紀錄' }));
+  return r || { dir: '', ok: false };
+}
 async function step(id, title, fn) {
   try { const r = await fn(); checks.push({ id, title, ok: !!r.ok, detail: r.detail || '' }); }
   catch (e) { checks.push({ id, title, ok: false, detail: '執行出錯：' + String(e && e.message || e) }); }
@@ -701,7 +796,7 @@ function finish(name) {
 // ---------- 情境一：手動蓋裝升級 ----------
 async function upgrade() {
   let dir = '';
-  await step('install-old', '靜默安裝 v' + OLD_VERSION + '（結束代碼 0、裝好的是這一版）', async () => { const r = await silentInstall(OLD_VERSION); dir = r.dir; return r; });
+  dir = (await installStep('install-old', '靜默安裝 v' + OLD_VERSION + '（結束代碼 0、裝好的是這一版）', OLD_VERSION)).dir;
   if (!dir) return finish('手動蓋裝升級');
   await step('old-shortcuts', 'v' + OLD_VERSION + ' 裝完的捷徑清單（記錄用）', async () => { const l = await snapshotShortcuts(dir, 'shortcuts-1-舊版裝完.json'); return { ok: l.length > 0, detail: showList(l) }; });
   await step('old-launch', 'v' + OLD_VERSION + ' 開得起來、出現登入畫面', async () => {
@@ -715,10 +810,8 @@ async function upgrade() {
     return { ok: true, detail: '資料夾：' + path.basename(d) };
   });
   await stopAppProcs(dir);
-  await step('install-new', '蓋裝 v' + NEW_VERSION + '（不先解除安裝；結束代碼 0、裝好的是新版、同一個資料夾）', async () => {
-    const r = await silentInstall(NEW_VERSION);
-    return { ok: r.ok && r.dir === dir, detail: r.detail + '；' + (r.dir === dir ? '跟舊版同一個資料夾' : '跟舊版不同資料夾！') };
-  });
+  await installStep('install-new', '蓋裝 v' + NEW_VERSION + '（不先解除安裝；結束代碼 0、裝好的是新版、同一個資料夾）', NEW_VERSION,
+    r => ({ ok: r.ok && r.dir === dir, detail: r.detail + '；' + (r.dir === dir ? '跟舊版同一個資料夾' : '跟舊版不同資料夾！') }));
   dir = findInstall() || dir;
   await step('new-install', 'v' + NEW_VERSION + ' 安裝內容：版本、跟打包驗過的一樣、保護開關', async () => checkNewInstall(dir, NEW_VERSION));
   await step('new-shortcuts', '蓋裝後的捷徑：新名在、舊名沒殘留', async () => { const l = await snapshotShortcuts(dir, 'shortcuts-2-蓋裝新版後.json'); const j = judgeShortcuts(l); return { ok: j.ok, detail: (j.problems.length ? j.problems.join('；') + '。' : '') + '清單：' + showList(l) }; });
@@ -770,7 +863,7 @@ async function autoupdate() {
     if (left) { log(tag + '開始前還有上一輪留下的安裝，先解除'); await uninstall(left); }
     let dir = '';
     try { cleanUpdaterState(); } catch (e) { await step('clean-' + n, tag + '：清掉上一輪的更新狀態', async () => ({ ok: false, detail: e.message })); break; }
-    await step('install-old-' + n, tag + '：靜默安裝 v' + OLD_VERSION + '（結束代碼 0、裝好的是這一版）', async () => { const r = await silentInstall(OLD_VERSION); dir = r.ok ? r.dir : ''; return r; });
+    { const r = await installStep('install-old-' + n, tag + '：靜默安裝 v' + OLD_VERSION + '（結束代碼 0、裝好的是這一版）', OLD_VERSION); dir = r.ok ? r.dir : ''; }
     if (!dir) break;
     const origYml = readYml(dir);
     learnCacheName(dir);
@@ -821,7 +914,7 @@ async function autoupdate() {
 async function quitpaths() {
   let dir = '';
   try { cleanUpdaterState(); } catch (e) { await step('clean', '清掉之前的更新狀態', async () => ({ ok: false, detail: e.message })); return finish('結束方式'); }
-  await step('install', '靜默安裝 v' + NEW_VERSION + '（結束代碼 0、裝好的是這一版）', async () => { const r = await silentInstall(NEW_VERSION); dir = r.ok ? r.dir : ''; return r; });
+  { const r = await installStep('install', '靜默安裝 v' + NEW_VERSION + '（結束代碼 0、裝好的是這一版）', NEW_VERSION); dir = r.ok ? r.dir : ''; }
   if (!dir) return finish('結束方式');
   await step('install-check', 'v' + NEW_VERSION + ' 安裝內容：版本、跟打包驗過的一樣、保護開關', async () => checkNewInstall(dir, NEW_VERSION));
   // 更新來源先指到本機、但先不給新版（latest.yml 版本＝自己），測結束方式時不會中途下載

@@ -152,3 +152,12 @@ test('第八輪：結束計時從真正送出那一刻起算；解除安裝要�
   assert.equal((src.match(/quitResult\(L, dir, \d+, crashes, before, act\.sent\)/g) || []).length, 3);
   assert.match(src, /!fs\.existsSync\(path\.join\(dir, APP_EXE\)\)/);
 });
+
+test('第一次實測後：讀不到捷徑指到哪會講清楚，讀到了才看檔在不在', () => {
+  const a = { where: '桌面', rel: L.NEW_NAME + '.lnk', target: '', err: 'wscript: x', targetExists: false, targetIsApp: false };
+  const b = { ...a, where: '開始選單' };
+  const r = L.judgeShortcuts([a, b]);
+  assert.equal(r.ok, false); assert.match(r.problems.join(), /讀不到新名捷徑指到哪/);
+  const good = [{ ...a, target: 'C:\\x\\a.exe', targetExists: true, targetIsApp: true }, { ...b, target: 'C:\\x\\a.exe', targetExists: true, targetIsApp: true }];
+  assert.equal(L.judgeShortcuts(good).ok, true);
+});
