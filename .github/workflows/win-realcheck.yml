@@ -22,7 +22,7 @@ on:
         default: 'test-0.2.11'
       new_asar_sha256:
         description: 新版安裝後 app.asar 應有的 sha256（打包後在本機驗過的值；空白＝不比對）
-        default: 'e13a2a48d353752d6cb5147366bcffdc0e7b0f02e0cc46403003eb1328239280'
+        default: '3d36c487cbb7a045685b7533dfeda54a4d82048df99edf28b72ad79cf6f556b0'
       rounds:
         description: 自動更新連跑幾次
         default: '3'
