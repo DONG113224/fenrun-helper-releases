@@ -161,3 +161,23 @@ test('第一次實測後：讀不到捷徑指到哪會講清楚，讀到了才�
   const good = [{ ...a, target: 'C:\\x\\a.exe', targetExists: true, targetIsApp: true }, { ...b, target: 'C:\\x\\a.exe', targetExists: true, targetIsApp: true }];
   assert.equal(L.judgeShortcuts(good).ok, true);
 });
+
+test('讀當機傾印：抓得到代碼、模組檔名（不含路徑）、版本、位置；不是傾印回 null', () => {
+  const b = Buffer.alloc(600);
+  b.write('MDMP', 0, 'latin1'); b.writeUInt32LE(2, 8); b.writeUInt32LE(32, 12);
+  b.writeUInt32LE(6, 32); b.writeUInt32LE(168, 36); b.writeUInt32LE(56, 40);
+  b.writeUInt32LE(4, 44); b.writeUInt32LE(112, 48); b.writeUInt32LE(224, 52);
+  b.writeUInt32LE(0xC0000005, 56 + 8); b.writeBigUInt64LE(0x401234n, 56 + 24);
+  b.writeUInt32LE(1, 224); const m = 228;
+  b.writeBigUInt64LE(0x400000n, m); b.writeUInt32LE(0x10000, m + 8); b.writeUInt32LE(336, m + 20);
+  b.writeUInt32LE((3 << 16) | 4, m + 32); b.writeUInt32LE((0 << 16) | 0, m + 36);
+  const name = Buffer.from('C:\\Users\\someone\\AppData\\Local\\Temp\\setup.exe', 'utf16le');
+  b.writeUInt32LE(name.length, 336); name.copy(b, 340);
+  const r = L.readMinidump(b);
+  assert.equal(r.module, 'setup.exe');
+  assert.equal(r.code, '0xC0000005');
+  assert.equal(r.offset, '0x1234');
+  assert.equal(r.version, '3.4.0.0');
+  assert.doesNotMatch(r.module, /Users|someone|\\/);
+  assert.equal(L.readMinidump(Buffer.from('not a dump')), null);
+});

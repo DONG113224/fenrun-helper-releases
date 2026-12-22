@@ -26,6 +26,9 @@ on:
       rounds:
         description: 自動更新連跑幾次
         default: '3'
+      install_rounds:
+        description: 安裝穩定度：同一台反覆全新安裝幾輪（1～10；每輪新舊版 × 藏不藏視窗各裝一次）
+        default: '6'
 permissions: {}
 concurrency:
   group: win-realcheck
@@ -43,6 +46,13 @@ jobs:
       cache_key: ${{ steps.key.outputs.cache_key }}
       exe_sha256: ${{ steps.key.outputs.exe_sha256 }}
     steps:
+      - name: 新舊版本不能一樣（一樣的話新版安裝檔會蓋掉舊版，測不出東西）
+        shell: bash
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+          NEW_VERSION: ${{ inputs.new_version }}
+        run: |
+          if [ "${OLD_VERSION}" = "${NEW_VERSION}" ]; then echo "新舊版本一樣：${NEW_VERSION}" >&2; exit 1; fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -82,18 +92,64 @@ jobs:
     needs: fetch
     name: ${{ matrix.label }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions: {}
     strategy:
       fail-fast: false
       matrix:
         include:
           - scenario: upgrade
+            id: upgrade
             label: 手動蓋裝升級（舊版→新版）
           - scenario: autoupdate
+            id: autoupdate
             label: 程式自己更新（連跑幾次）
           - scenario: quitpaths
+            id: quitpaths
             label: 新版的各種結束方式＋新版自己的更新
+          - scenario: installstab
+            id: installstab
+            label: 安裝程式穩定度（同一台反覆全新安裝，新舊版、藏不藏視窗輪流）
+          - scenario: fresh
+            id: fresh-new-hide-1
+            fresh_version: new
+            fresh_hide: '1'
+            label: 全新機第一次安裝：新版（藏視窗）第1台
+          - scenario: fresh
+            id: fresh-new-hide-2
+            fresh_version: new
+            fresh_hide: '1'
+            label: 全新機第一次安裝：新版（藏視窗）第2台
+          - scenario: fresh
+            id: fresh-new-show-1
+            fresh_version: new
+            fresh_hide: '0'
+            label: 全新機第一次安裝：新版（不藏視窗）第1台
+          - scenario: fresh
+            id: fresh-new-show-2
+            fresh_version: new
+            fresh_hide: '0'
+            label: 全新機第一次安裝：新版（不藏視窗）第2台
+          - scenario: fresh
+            id: fresh-old-hide-1
+            fresh_version: old
+            fresh_hide: '1'
+            label: 全新機第一次安裝：舊版（藏視窗）第1台
+          - scenario: fresh
+            id: fresh-old-hide-2
+            fresh_version: old
+            fresh_hide: '1'
+            label: 全新機第一次安裝：舊版（藏視窗）第2台
+          - scenario: fresh
+            id: fresh-old-show-1
+            fresh_version: old
+            fresh_hide: '0'
+            label: 全新機第一次安裝：舊版（不藏視窗）第1台
+          - scenario: fresh
+            id: fresh-old-show-2
+            fresh_version: old
+            fresh_hide: '0'
+            label: 全新機第一次安裝：舊版（不藏視窗）第2台
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -138,13 +194,16 @@ jobs:
           NEW_VERSION: ${{ inputs.new_version }}
           NEW_ASAR_SHA256: ${{ inputs.new_asar_sha256 }}
           ROUNDS: ${{ inputs.rounds }}
+          INSTALL_ROUNDS: ${{ inputs.install_rounds }}
+          FRESH_VERSION: ${{ matrix.fresh_version }}
+          FRESH_HIDE: ${{ matrix.fresh_hide }}
           SCENARIO: ${{ matrix.scenario }}
         run: node tests/win-realcheck.cjs "${SCENARIO}"
       - name: 上傳結果（只有判定清單與遮過的紀錄；截圖不公開）
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: win-realcheck-${{ matrix.scenario }}
+          name: win-realcheck-${{ matrix.id }}
           path: |
             out/*.json
             out/*.md
