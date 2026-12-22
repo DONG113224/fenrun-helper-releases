@@ -1,0 +1,152 @@
+# 分潤小幫手 Windows 真機實測（只能有權限的人手動按 Run workflow；不會自己跑、別人 fork 也觸發不了這裡）。
+# 這個倉庫只放安裝檔和測試步驟：不放程式原始碼、不放金鑰、也不從任何私有倉庫拿東西。
+# 要測的新版安裝檔先放在這個倉庫的「草稿」發行版（不公開）。
+# 權限分開：
+#   1. 「拿草稿」這個工作要能讀草稿，GitHub 規定要 contents: write。它只下載、核對，不執行任何安裝檔。
+#      檔案用這次執行專用的快取交給下一個工作（快取鍵帶著檔案指紋）；實測工作拿到後再核對一次指紋。
+#      快取不是保密手段：這個安裝檔之後本來就要公開上架，裡面沒有機密。
+#   2. 「實測」工作完全沒有權限（permissions: {}），才去裝、開程式。舊版從公開發行版直接下載，不用權杖。
+# 日誌與結果檔都是公開的：截圖只在雲端機上用來確認畫面不是空白、不上傳；網址、帳號、權杖樣式的字一律遮掉；不登入、不輸入任何密碼。
+name: Windows 真機實測
+on:
+  workflow_dispatch:
+    inputs:
+      old_version:
+        description: 先裝的舊版（已公開上架，沒有 v）
+        default: '0.2.10'
+      new_version:
+        description: 要測的新版（沒有 v）
+        default: '0.2.11'
+      draft_tag:
+        description: 新版安裝檔放在哪個草稿（草稿的標籤名）
+        default: 'test-0.2.11'
+      new_asar_sha256:
+        description: 新版安裝後 app.asar 應有的 sha256（打包後在本機驗過的值；空白＝不比對）
+        default: 'e13a2a48d353752d6cb5147366bcffdc0e7b0f02e0cc46403003eb1328239280'
+      rounds:
+        description: 自動更新連跑幾次
+        default: '3'
+permissions: {}
+concurrency:
+  group: win-realcheck
+  cancel-in-progress: false
+jobs:
+  fetch:
+    if: github.repository == 'DONG113224/fenrun-helper-releases'
+    name: 拿草稿裡的新版（只下載、核對，不執行）
+    # 跟實測同樣用 Windows 機，快取才能原樣交過去（不同系統的快取格式可能不通）
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      cache_key: ${{ steps.key.outputs.cache_key }}
+      exe_sha256: ${{ steps.key.outputs.exe_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: 下載草稿裡的新版安裝檔與 latest.yml
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_VERSION: ${{ inputs.new_version }}
+          DRAFT_TAG: ${{ inputs.draft_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p draft
+          gh release download "${DRAFT_TAG}" -R "${GITHUB_REPOSITORY}" -p "fenrun-helper-setup-${NEW_VERSION}.exe" -p latest.yml -D draft
+          ls -l draft
+      - name: 核對 latest.yml（版本、每個檔案的大小與 sha512）
+        shell: bash
+        env:
+          NEW_VERSION: ${{ inputs.new_version }}
+        run: node tests/win-realcheck.cjs verifyfeed draft "${NEW_VERSION}"
+      - name: 算檔案指紋（當快取鍵；只重跑實測工作時也拿得到同一份）
+        id: key
+        shell: bash
+        env:
+          NEW_VERSION: ${{ inputs.new_version }}
+        run: |
+          set -euo pipefail
+          exe=$(sha256sum "draft/fenrun-helper-setup-${NEW_VERSION}.exe" | cut -d' ' -f1)
+          yml=$(sha256sum draft/latest.yml | cut -d' ' -f1)
+          echo "exe_sha256=${exe}" >> "$GITHUB_OUTPUT"
+          echo "cache_key=draft-${GITHUB_RUN_ID}-${exe:0:16}-${yml:0:16}" >> "$GITHUB_OUTPUT"
+      - name: 交給實測工作
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: draft
+          key: ${{ steps.key.outputs.cache_key }}
+  realcheck:
+    needs: fetch
+    name: ${{ matrix.label }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: upgrade
+            label: 手動蓋裝升級（舊版→新版）
+          - scenario: autoupdate
+            label: 程式自己更新（連跑幾次）
+          - scenario: quitpaths
+            label: 新版的各種結束方式＋新版自己的更新
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: 拿到新版（上一個工作核對過的）
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: draft
+          key: ${{ needs.fetch.outputs.cache_key }}
+          fail-on-cache-miss: true
+      - name: 核對拿到的新版就是上一個工作核對過的那份
+        shell: bash
+        env:
+          NEW_VERSION: ${{ inputs.new_version }}
+          WANT_SHA256: ${{ needs.fetch.outputs.exe_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(sha256sum "draft/fenrun-helper-setup-${NEW_VERSION}.exe" | cut -d' ' -f1)
+          [ -n "${WANT_SHA256}" ] && [ "${got}" = "${WANT_SHA256}" ] || { echo "安裝檔指紋對不上"; exit 1; }
+          node tests/win-realcheck.cjs verifyfeed draft "${NEW_VERSION}"
+      - name: 下載舊版並核對（公開發行版，不用權杖；用它自己的 latest.yml 核對大小與 sha512）
+        shell: bash
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p old dl
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${OLD_VERSION}"
+          curl -fsSL -o "old/fenrun-helper-setup-${OLD_VERSION}.exe" "${base}/fenrun-helper-setup-${OLD_VERSION}.exe"
+          curl -fsSL -o old/latest.yml "${base}/latest.yml"
+          node tests/win-realcheck.cjs verifyfeed old "${OLD_VERSION}"
+          cp "old/fenrun-helper-setup-${OLD_VERSION}.exe" dl/
+          cp draft/* dl/
+          ls -l dl
+      - name: 先檢查實測腳本裡的 PowerShell 語法
+        shell: bash
+        run: node tests/win-realcheck.cjs checkps
+      - name: 實測
+        shell: bash
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+          NEW_VERSION: ${{ inputs.new_version }}
+          NEW_ASAR_SHA256: ${{ inputs.new_asar_sha256 }}
+          ROUNDS: ${{ inputs.rounds }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: node tests/win-realcheck.cjs "${SCENARIO}"
+      - name: 上傳結果（只有判定清單與遮過的紀錄；截圖不公開）
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: win-realcheck-${{ matrix.scenario }}
+          path: |
+            out/*.json
+            out/*.md
+            out/*.txt
+          if-no-files-found: warn
