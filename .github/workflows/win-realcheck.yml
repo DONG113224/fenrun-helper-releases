@@ -29,6 +29,11 @@ on:
       install_rounds:
         description: 安裝穩定度：同一台反覆全新安裝幾輪（1～10；每輪新舊版 × 藏不藏視窗各裝一次）
         default: '6'
+      suite:
+        description: 跑哪一組：full＝原本 12 項；crashhunt＝抓安裝程式當機（新舊版各 30 台全新雲端機，不藏視窗）
+        type: choice
+        options: [full, crashhunt]
+        default: full
 permissions: {}
 concurrency:
   group: win-realcheck
@@ -90,6 +95,7 @@ jobs:
           key: ${{ steps.key.outputs.cache_key }}
   realcheck:
     needs: fetch
+    if: inputs.suite != 'crashhunt'
     name: ${{ matrix.label }}
     runs-on: windows-latest
     timeout-minutes: 90
@@ -204,6 +210,84 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: win-realcheck-${{ matrix.id }}
+          path: |
+            out/*.json
+            out/*.md
+            out/*.txt
+          if-no-files-found: warn
+  # 抓安裝程式當機：新舊版各 30 台全新雲端機。每台：第一次照舊方式裝（不藏視窗，算當機率）→ 同一台換啟動方式再裝 → 掛微軟 ProcDump 裝到抓到傾印。
+  crashhunt:
+    needs: fetch
+    if: inputs.suite == 'crashhunt'
+    name: 抓當機：${{ matrix.version == 'new' && '新版' || '舊版' }}第${{ matrix.n }}台
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [old, new]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: 拿到新版（上一個工作核對過的）
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: draft
+          key: ${{ needs.fetch.outputs.cache_key }}
+          fail-on-cache-miss: true
+      - name: 核對拿到的新版就是上一個工作核對過的那份
+        shell: bash
+        env:
+          NEW_VERSION: ${{ inputs.new_version }}
+          WANT_SHA256: ${{ needs.fetch.outputs.exe_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(sha256sum "draft/fenrun-helper-setup-${NEW_VERSION}.exe" | cut -d' ' -f1)
+          [ -n "${WANT_SHA256}" ] && [ "${got}" = "${WANT_SHA256}" ] || { echo "安裝檔指紋對不上"; exit 1; }
+          node tests/win-realcheck.cjs verifyfeed draft "${NEW_VERSION}"
+      - name: 下載舊版並核對（公開發行版，不用權杖；用它自己的 latest.yml 核對大小與 sha512）
+        shell: bash
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p old dl
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${OLD_VERSION}"
+          curl -fsSL -o "old/fenrun-helper-setup-${OLD_VERSION}.exe" "${base}/fenrun-helper-setup-${OLD_VERSION}.exe"
+          curl -fsSL -o old/latest.yml "${base}/latest.yml"
+          node tests/win-realcheck.cjs verifyfeed old "${OLD_VERSION}"
+          cp "old/fenrun-helper-setup-${OLD_VERSION}.exe" dl/
+          cp draft/* dl/
+          ls -l dl
+      - name: 先檢查實測腳本裡的 PowerShell 語法
+        shell: bash
+        run: node tests/win-realcheck.cjs checkps
+      - name: 拿微軟官方 ProcDump（只在這台雲端機用；確認是微軟的有效簽章才用）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path tools | Out-Null
+          Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Procdump.zip' -OutFile tools/pd.zip
+          Expand-Archive -Path tools/pd.zip -DestinationPath tools/procdump -Force
+          $sig = Get-AuthenticodeSignature tools/procdump/procdump.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'ProcDump 簽章不對，不用' }
+          "PROCDUMP=$((Resolve-Path tools/procdump/procdump.exe).Path)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: 實測
+        shell: bash
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+          NEW_VERSION: ${{ inputs.new_version }}
+          NEW_ASAR_SHA256: ${{ inputs.new_asar_sha256 }}
+          CRASH_VERSION: ${{ matrix.version }}
+        run: node tests/win-realcheck.cjs crashhunt
+      - name: 上傳結果（只有判定清單與遮過的紀錄；傾印不上傳）
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crashhunt-${{ matrix.version }}-${{ matrix.n }}
           path: |
             out/*.json
             out/*.md

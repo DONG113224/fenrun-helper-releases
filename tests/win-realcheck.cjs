@@ -375,6 +375,29 @@ const PS = {
     "  if([string]::Equals($d['AppName'],$env:INST_NAME,[StringComparison]::OrdinalIgnoreCase)){ $m+=[pscustomobject]@{ module=$d['ModuleName']; code=$d['ExceptionCode']; offset=$d['FaultingOffset'] } } else { $others++ } }",
     "[Console]::Out.Write((ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ query=$q; matched=@($m); others=$others })))",
   ].join('\n') + '\n',
+  // 系統層的記憶體防護設定（ASLR／DEP／SEHOP）：舊安裝程式外殼（NSIS 3.04，2018 年）可能跟某些設定不合
+  mitig: PS_HEAD + [
+    "$o=[ordered]@{}",
+    "try { $m=Get-ProcessMitigation -System -ErrorAction Stop; $o.forceRelocate=[string]$m.Aslr.ForceRelocateImages; $o.bottomUp=[string]$m.Aslr.BottomUp; $o.highEntropy=[string]$m.Aslr.HighEntropy; $o.dep=[string]$m.Dep.Enable; $o.sehop=[string]$m.SEHOP.Enable } catch { $o.err=$_.Exception.GetType().Name }",
+    "[Console]::Out.Write((ConvertTo-Json -Compress -InputObject ([pscustomobject]$o)))",
+  ].join('\n') + '\n',
+  // 系統當機回報（WER）資料夾裡，這次之後新出現、跟安裝程式有關的報告：只讀「出錯模組、版本、代碼、位置」這幾欄
+  werreports: PS_HEAD + [
+    "$since=[DateTimeOffset]::FromUnixTimeMilliseconds([int64]$env:SINCE_MS).LocalDateTime",
+    "$roots=@((Join-Path $env:ProgramData 'Microsoft\\Windows\\WER\\ReportArchive'),(Join-Path $env:ProgramData 'Microsoft\\Windows\\WER\\ReportQueue'),(Join-Path $env:LOCALAPPDATA 'Microsoft\\Windows\\WER\\ReportArchive'),(Join-Path $env:LOCALAPPDATA 'Microsoft\\Windows\\WER\\ReportQueue'))",
+    "$out=@(); $others=0",
+    "foreach($r in $roots){ if(-not (Test-Path -LiteralPath $r)){continue}",
+    "  foreach($d in @(Get-ChildItem -LiteralPath $r -Directory -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since })){",
+    "    $f=Join-Path $d.FullName 'Report.wer'; if(-not (Test-Path -LiteralPath $f)){continue}",
+    "    $lines=@(Get-Content -LiteralPath $f -Encoding Unicode -ErrorAction SilentlyContinue); $names=@{}; $vals=@{}; $app=''",
+    "    foreach($l in $lines){ if($l -match '^Sig\\[(\\d+)\\]\\.Name=(.*)$'){ $names[$matches[1]]=$matches[2] } elseif($l -match '^Sig\\[(\\d+)\\]\\.Value=(.*)$'){ $vals[$matches[1]]=$matches[2] } elseif($l -match '^AppName=(.*)$'){ $app=$matches[1] } }",
+    "    $sig=[ordered]@{}; foreach($k in $names.Keys){ $n=$names[$k]; if($n -match 'Application Name|Fault Module Name|Fault Module Version|Exception Code|Exception Offset'){ $sig[$n]=$vals[$k] } }",
+    "    $an=[string]$sig['Application Name']",
+    "    if(($an -like 'fenrun*') -or ($an -like 'Un_*') -or ($an -like 'Au_*') -or ($an -like 'Uninstall*') -or ($app -like '*fenrun*')){ $out+=[pscustomobject]@{ kind=($d.Name -split '_')[0]; sig=[pscustomobject]$sig } } else { $others++ } } }",
+    "[Console]::Out.Write((ConvertTo-Json -Compress -Depth 4 -InputObject ([pscustomobject]@{ reports=@($out); others=$others })))",
+  ].join('\n') + '\n',
+  // 用 Start-Process 跑安裝程式（跟在檔案總管點兩下一樣走系統的「開啟」流程，不經過 Node 的管線）
+  shellrun: PS_HEAD + "$p=Start-Process -FilePath $env:EXE -ArgumentList '/S' -Wait -PassThru\n[Console]::Out.Write([string]$p.ExitCode)\n",
   // 只拍程式視窗：用 PrintWindow 拍視窗本身（不從螢幕截，免得拍到別的東西）；拍出來一片同色會在日誌註明
   shotWindow: PS_HEAD + "Add-Type -AssemblyName System.Drawing\n" + WIN32 + [
     "[void][FrW]::SetProcessDPIAware()",
@@ -1137,21 +1160,60 @@ async function checkps() {
 // 每次裝之前都要確認這台回到「完全沒裝過」，做不到就停（不把蓋裝當成全新安裝）。
 const parseRounds = () => { const t = String(process.env.INSTALL_ROUNDS || '6').trim(); if (!/^\d+$/.test(t) || +t < 1 || +t > 10) throw new Error('install_rounds 要是 1～10 的整數，收到：' + t); return +t; };
 const showAv = a => !a ? '讀不到' : '防毒即時掃描 ' + (a.rtp === true ? '開' : a.rtp === false ? '關' : '讀不到') + '、系統當機回報原本 ' + (a.werDisabled === 1 ? '被關掉' : a.werDisabled === 0 ? '開著' : '沒設定或讀不到') + '、Windows ' + a.os;
-async function oneFreshInstall(ver, hide, tag, rows) {
+// 啟動方式：pipe＝之前一直用的（Node 直接開、接管線）；ignore＝不接管線；shell＝Start-Process（像點兩下）；procdump＝掛著微軟 ProcDump 開（當掉就存傾印）
+const PROCDUMP = process.env.PROCDUMP || '';
+const PD_DIR = path.join(os.tmpdir(), 'fenrun-pd');
+async function runInstaller(ver, how, hide) {
+  const exe = installerOf(ver);
+  if (how === 'ignore') { try { return cp.spawnSync(exe, ['/S'], { timeout: 5 * 60 * 1000, windowsHide: hide, stdio: 'ignore' }); } catch (e) { return { status: null, error: e }; } }
+  if (how === 'shell') { const t = await ps('shellrun', { EXE: exe }, 5 * 60 * 1000); return t !== null && /^-?\d+$/.test(t) ? { status: Number(t) >>> 0 } : { status: null, error: { code: 'shellrun-fail' } }; }
+  if (how === 'procdump') {
+    if (!PROCDUMP || !fs.existsSync(PROCDUMP)) return { status: null, error: { code: 'no-procdump' } };
+    try { fs.mkdirSync(PD_DIR, { recursive: true }); } catch { /* 下面會找不到傾印 */ }
+    const r = cp.spawnSync(PROCDUMP, ['-accepteula', '-ma', '-e', '-x', PD_DIR, exe, '/S'], { timeout: 5 * 60 * 1000, windowsHide: hide, encoding: 'utf8' });
+    const txt = String(r.stdout || '') + String(r.stderr || '');
+    const m = /exit(?:ed)?(?: with)?(?: code)?[:\s]+(0x[0-9a-f]+|-?\d+)/i.exec(txt);
+    const lines = txt.split(/\r?\n/).filter(l => /exception|exit|dump/i.test(l)).map(l => redact(l.replace(/[A-Za-z]:\\[^\s]*/g, '<路徑>')).slice(0, 160)).slice(0, 6);
+    // 安裝程式的結束代碼從 ProcDump 的輸出讀；讀不到就是 null（之後算「無法判定」，除非有裝好或有傾印）。ProcDump 自己的結束代碼另外記。
+    return { status: m ? (m[1].startsWith('0x') ? parseInt(m[1], 16) : Number(m[1]) >>> 0) : null, procdump: lines, pdExit: r.status, error: r.error };
+  }
+  try { return cp.spawnSync(exe, ['/S'], { timeout: 5 * 60 * 1000, windowsHide: hide }); } catch (e) { return { status: null, error: e }; }
+}
+function pdDumpsSince(sinceMs) {
+  let files = [];
+  try { files = fs.readdirSync(PD_DIR).filter(f => /\.dmp$/i.test(f) && fs.statSync(path.join(PD_DIR, f)).mtimeMs >= sinceMs - 2000); } catch { files = []; }
+  return files.map(f => { try { return readMinidump(fs.readFileSync(path.join(PD_DIR, f))); } catch { return null; } });
+}
+async function oneFreshInstall(ver, hide, tag, rows, how = 'pipe') {
   const a0 = await psJson('avstatus');
   const t0 = Date.now();
-  let r; try { r = cp.spawnSync(installerOf(ver), ['/S'], { timeout: 5 * 60 * 1000, windowsHide: hide }); } catch (e) { r = { status: null, error: e }; }
+  const r = await runInstaller(ver, how, hide);
   const secs = Math.round((Date.now() - t0) / 100) / 10;
   const partial = r.status === 0 ? '' : partialInfo(); // 結束後馬上記，盡量接近當掉那一刻
-  let dir = ''; for (let k = 0; k < (r.status === 0 ? 30 : 3); k++) { dir = findInstall(); if (dir) break; await sleep(1000); }
+  // ProcDump：有沒有存到傾印直接看檔案數（讀不懂也算有存到）
+  const pd = how === 'procdump' ? pdDumpsSince(t0) : [];
+  const pdGot = pd.length > 0;
+  // ProcDump 讀不到安裝程式代碼、但沒出錯也沒傾印：用「裝好的資料夾、版本對不對」判斷成功
+  const maybeOk = r.status === 0 || (how === 'procdump' && r.status === null && !r.error && !pdGot);
+  let dir = ''; for (let k = 0; k < (maybeOk ? 30 : 3); k++) { dir = findInstall(); if (dir) break; await sleep(1000); }
   let v = ''; try { v = dir ? asarInfo(dir).version : ''; } catch { v = ''; }
-  const installed = r.status === 0 && !!dir && v === ver;
-  const dumps = r.status === INSTALLER_CRASH ? showDumps(await dumpsSince(path.basename(installerOf(ver)), t0)) : '';
+  const installed = maybeOk && !!dir && v === ver;
+  const crashed = !installed; // 沒裝好就收集證據（分類在下面）
+  let dumps = crashed ? showDumps(await dumpsSince(path.basename(installerOf(ver)), t0)) : '';
+  if (how === 'procdump') dumps = (pdGot ? 'ProcDump 存到 ' + pd.length + ' 份傾印：' + showDumps(pd) : 'ProcDump 沒有存到傾印') + (dumps ? '；系統：' + dumps : '');
+  const wer = crashed ? await psJson('werreports', { SINCE_MS: String(t0 - 2000) }) : null;
+  const ev = crashed ? await psJson('crashinfo', { SINCE_MS: String(t0 - 2000), INST_NAME: path.basename(installerOf(ver)) }) : null;
   const a1 = await psJson('avstatus');
-  const row = { tag, version: ver, hide, status: r.error ? '開不起來（' + (r.error.code || 'error') + '）' : r.status, secs, installed, partial: installed ? '' : partial, dumps,
+  const row = { tag, how, version: ver, hide, status: r.error ? '開不起來（' + (r.error.code || 'error') + '）' : r.status, secs, installed, partial: installed ? '' : partial, dumps,
     rtp: a1 ? a1.rtp : null, defenderCpuSecs: a0 && a1 && a0.mpCpu != null && a1.mpCpu != null ? Math.round((a1.mpCpu - a0.mpCpu) * 10) / 10 : null };
+  if (crashed) { row.wer = wer ? wer.reports.map(x => x.sig) : '讀不到'; row.events = ev ? ev.matched : '讀不到'; }
+  if (r.procdump) { row.procdump = r.procdump; row.procdumpExit = r.pdExit; }
+  if (how === 'procdump') row.pdDump = pdGot;
+  // 分類：ok＝裝好；crash＝確認當機（結束代碼 0xC0000005，或 ProcDump 存到當機傾印）；other＝其他失敗（逾時、開不起來、別的代碼、版本不對）；unknown＝分不出來
+  // 有當機證據優先算當機（就算看起來裝好了）；裝好的照常在下面解除安裝
+  row.outcome = (r.status === INSTALLER_CRASH || pdGot) ? 'crash' : installed ? 'ok' : (r.status === null && !r.error) ? 'unknown' : 'other';
   rows.push(row);
-  log(tag + ' v' + ver + (hide ? '（藏視窗）' : '（不藏視窗）') + '：' + (installed ? '裝好' : '沒裝好（代碼 ' + row.status + '；' + row.partial + (dumps ? '；' + dumps : '') + '）') + '，' + secs + ' 秒');
+  log(tag + ' v' + ver + '［' + how + '］' + (hide ? '（藏視窗）' : '（不藏視窗）') + '：' + (installed ? '裝好' : '沒裝好（代碼 ' + row.status + '；' + row.partial + (dumps ? '；' + dumps : '') + '）') + '，' + secs + ' 秒');
   // 回到沒裝過：有裝好就先正常解除安裝（記結果）；之後還有殘留（例如解除安裝程式自己留在資料夾）再做受保護的清理
   if (installed) { const un = await uninstall(dir); row.uninstall = un.detail; }
   let clean = await machineClean();
@@ -1204,11 +1266,47 @@ async function fresh() {
   finish('全新機第一次安裝');
 }
 
+// ---------- 情境六：抓安裝程式當機（每台全新雲端機：第一次照舊方式裝 → 同一台換啟動方式再裝 → 掛 ProcDump 裝到抓到傾印） ----------
+const HOWS = ['pipe', 'ignore', 'shell'];
+async function crashhunt() {
+  const which = process.env.CRASH_VERSION === 'old' ? OLD_VERSION : process.env.CRASH_VERSION === 'new' ? NEW_VERSION : '';
+  if (!which) throw new Error('CRASH_VERSION 要是 old 或 new');
+  const rows = [], save = () => fs.writeFileSync(path.join(OUT_DIR, 'crashhunt.json'), JSON.stringify(redactDeep(rows), null, 2), 'utf8');
+  const dumpCfg = await setupDumps();
+  const env0 = await psJson('avstatus'), mit = await psJson('mitig');
+  await step('env', '雲端機環境（記錄用）', async () => ({ ok: true, detail: showAv(env0) + '；當機傾印設定：' + dumpCfg + '；記憶體防護：' + (mit ? JSON.stringify(mit) : '讀不到') + '；ProcDump：' + (PROCDUMP && fs.existsSync(PROCDUMP) ? '有' : '沒有') }));
+  if ((await machineClean()) !== true) { await step('clean0', '開始前這台完全沒裝過分潤小幫手', async () => ({ ok: false, detail: '開始前就有安裝或殘留（或讀不到）' })); return finish('抓安裝程式當機'); }
+  const isNew = which === NEW_VERSION;
+  const first = await oneFreshInstall(which, false, '全新機第一次', rows, 'pipe'); save();
+  await step('first', (isNew ? '新版' : '舊版（基準，記錄用）') + ' v' + which + ' 全新雲端機第一次安裝（不藏視窗）' + (isNew ? '就成功' : ''), async () => ({ ok: isNew ? first.installed : true, detail: '結果 ' + first.outcome + '；結束代碼 ' + first.status + '、' + first.secs + ' 秒' + (first.installed ? '、裝好了' : '；' + first.partial + (first.dumps ? '；' + first.dumps : '')) }));
+  // 第一次之後回不到沒裝過，後面一律不做（免得把蓋裝當全新安裝）
+  let stopped = first.restored ? '' : '第一次安裝後回不到沒裝過的樣子，後面不做';
+  // 同一台換啟動方式各裝 2 次（都不藏視窗），看當機跟啟動方式有沒有關係
+  for (let i = 0; i < 2 && !stopped; i++) for (const how of HOWS) {
+    const row = await oneFreshInstall(which, false, '再裝', rows, how); save();
+    if (!row.restored) { stopped = '回不到沒裝過的樣子，後面不做'; break; }
+  }
+  // 掛 ProcDump 裝，最多 4 次，抓到傾印就停
+  for (let i = 0; i < 4 && !stopped; i++) {
+    const row = await oneFreshInstall(which, false, '掛ProcDump', rows, 'procdump'); save();
+    if (!row.restored) { stopped = '回不到沒裝過的樣子，後面不做'; break; }
+    if (row.pdDump === true) break;
+  }
+  // 啟動方式比較只算「再裝」和「掛ProcDump」，第一次另外算
+  const by = how => { const rs = rows.filter(r => r.how === how && r.tag !== '全新機第一次'); if (!rs.length) return ''; const c = k => rs.filter(r => r.outcome === k).length; return how + ' ' + rs.length + ' 次：成功 ' + c('ok') + '、當機 ' + c('crash') + '、其他失敗 ' + c('other') + '、分不出來 ' + c('unknown'); };
+  await step('methods', '換啟動方式再裝（記錄用）', async () => ({ ok: true, detail: [...HOWS, 'procdump'].map(by).filter(Boolean).join('；') + (stopped ? '；' + stopped : '') }));
+  const caught = rows.filter(r => r.pdDump === true || /傾印：/.test(r.dumps || '')).map(r => r.dumps);
+  const werHit = rows.filter(r => Array.isArray(r.wer) && r.wer.length).map(r => JSON.stringify(r.wer[0]));
+  await step('evidence', '當機證據（記錄用）', async () => ({ ok: true, detail: (caught.length ? '傾印：' + caught.slice(0, 2).join('／') : '沒抓到傾印') + '；系統當機報告：' + (werHit.length ? werHit.slice(0, 2).join('／') : '沒有') }));
+  save();
+  finish('抓安裝程式當機');
+}
+
 const cmd = process.argv[2];
 if (cmd === 'checkps') { checkps(); return; }
 if (OLD_VERSION === NEW_VERSION) { console.error('新舊版本一樣（' + OLD_VERSION + '），新版安裝檔會蓋掉舊版的，測不出東西，不跑。'); process.exit(2); }
-const main = { upgrade, autoupdate, quitpaths, installstab, fresh }[cmd];
-if (!main) { console.error('用法：node tests/win-realcheck.cjs upgrade|autoupdate|quitpaths|installstab|fresh|verifyfeed <資料夾> <版本>'); process.exit(2); }
+const main = { upgrade, autoupdate, quitpaths, installstab, fresh, crashhunt }[cmd];
+if (!main) { console.error('用法：node tests/win-realcheck.cjs upgrade|autoupdate|quitpaths|installstab|fresh|crashhunt|verifyfeed <資料夾> <版本>'); process.exit(2); }
 if (process.platform !== 'win32') { console.error('這支只能在 Windows 上跑。'); process.exit(2); }
 setupDumps().then(() => main()).catch(e => { log('整個實測跑到一半出錯：', e && e.stack || e); checks.push({ id: 'fatal', title: '實測中斷', ok: false, detail: String(e && e.message || e) }); finish(cmd); })
   // 不管還有什麼沒關乾淨（本機更新來源、盯安裝程式的 PowerShell），報告寫完就結束，免得卡到工作流程時限
