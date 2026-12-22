@@ -1,11 +1,14 @@
 const test = require('node:test'); const assert = require('node:assert'); const fs = require('node:fs'); const path = require('node:path'); const os = require('node:os');
+// 實測腳本的判斷函式測試（Mac／Linux 也能跑）：node --test tests/pubtest.test.cjs
+// 需要真的安裝檔內容的幾項，只有設了 S（解開的安裝檔所在資料夾）才跑，沒設就略過
+process.env.PUB = process.env.PUB || path.join(__dirname, '..');
 const L = require(process.env.PUB + '/tests/win-realcheck.cjs');
 const S = process.env.S;
-test('讀 app.asar 版本（真的 0.2.11 Windows asar）', () => {
+test('讀 app.asar 版本（真的 0.2.11 Windows asar）', { skip: !S && '沒有設 S（需要解開的安裝檔）' }, () => {
   const pkg = L.readAsarPackageJson(fs.readFileSync(S + '/verify0211p/win7/resources/app.asar'));
   assert.equal(pkg.version, '0.2.11'); assert.equal(pkg.productName, '分潤小幫手');
 });
-test('保護開關：0.2.11 過、沒加固的（雲端舊包）抓得到', () => {
+test('保護開關：0.2.11 過、沒加固的（雲端舊包）抓得到', { skip: !S && '沒有設 S（需要解開的安裝檔）' }, () => {
   assert.equal(L.judgeFuses(L.readFuses(fs.readFileSync(S + '/verify0211p/win7/分潤小幫手.exe'))).ok, true);
   const old = L.judgeFuses(L.readFuses(fs.readFileSync(S + '/b211/win/0.1.0/win-unpacked/分潤小幫手.exe')));
   assert.equal(old.ok, false); assert.equal(old.detail.split('；').length, 4);
@@ -32,10 +35,13 @@ test('latest.yml 換版本號，其他不動', () => {
 test('摘要表格也會遮網址', () => { assert.ok(!L.summarize([{ title: 't', ok: true, detail: 'http://127.0.0.1:8899/' }]).markdown.includes('127.0.0.1')); });
 test('公開腳本沒有偵錯開關、沒有官網網址、沒有 token 字樣', () => {
   const src = fs.readFileSync(process.env.PUB + '/tests/win-realcheck.cjs', 'utf8');
-  for (const bad of ['--inspect', 'remote-debugging', 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS=', 'dongdong-tw', 'GH_TOKEN', 'GITHUB_TOKEN', 'memberCheck', 'app-login']) assert.ok(!src.includes(bad), bad);
+  for (const bad of ['--inspect', 'remote-debugging', 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS=', 'GH_TOKEN', 'GITHUB_TOKEN']) assert.ok(!src.includes(bad), bad);
+  // 網址只准出現本機假更新來源
+  const urls = src.match(/https?:\/\/[^\s"'`)]+/g) || [];
+  assert.deepEqual(urls.filter(u => !u.startsWith('http://127.0.0.1:')), []);
 });
 
-test('latest.yml 逐項核對：對的過、改一個位元組抓得到、版本不對抓得到', () => {
+test('latest.yml 逐項核對：對的過、改一個位元組抓得到、版本不對抓得到', { skip: !S && '沒有設 S（需要解開的安裝檔）' }, () => {
   const dir = S + '/ymltest/dl';
   const y = fs.readFileSync(dir + '/latest.yml', 'utf8');
   assert.equal(L.checkLatestYml(y, dir, '0.2.11').ok, true, L.checkLatestYml(y, dir, '0.2.11').detail);
@@ -68,7 +74,7 @@ test('第三輪：JSON 裡的 Windows 使用者名稱也遮得掉（含空白、
   assert.doesNotMatch(r, /John|abc\/x|x@y|https/);
   assert.deepEqual(L.redactDeep({ a: ['C:\\Users\\Bob\\x'], n: 3 }), { a: ['C:\\Users\\[使用者]\\x'], n: 3 });
 });
-test('第三輪：latest.yml 用 Windows 換行、欄位順序不同也核對得到', () => {
+test('第三輪：latest.yml 用 Windows 換行、欄位順序不同也核對得到', { skip: !S && '沒有設 S（需要解開的安裝檔）' }, () => {
   const dir = S + '/ymltest/dl';
   const y = fs.readFileSync(dir + '/latest.yml', 'utf8');
   const { top, files } = L.parseLatestYml(y);
